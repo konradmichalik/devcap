@@ -460,17 +460,26 @@ fn urlencoded(s: &str) -> String {
         .replace('?', "%3F")
 }
 
-/// Sum branch-level diff stats into a project-level stat, de-duplicating the
-/// changed files across branches.
+/// Build a project-level stat, counting each commit and each changed file once
+/// even when several branches contain them.
 fn project_diff_stat(branch_data: &[(BranchLog, HashSet<String>)]) -> DiffStat {
     let mut files: HashSet<&str> = HashSet::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut insertions = 0u32;
     let mut deletions = 0u32;
     for (branch, branch_files) in branch_data {
-        if let Some(stat) = &branch.diff_stat {
-            insertions += stat.insertions;
-            deletions += stat.deletions;
-            files.extend(branch_files.iter().map(String::as_str));
+        if branch.diff_stat.is_none() {
+            continue;
+        }
+        files.extend(branch_files.iter().map(String::as_str));
+        for commit in &branch.commits {
+            let Some(stat) = &commit.diff_stat else {
+                continue;
+            };
+            if seen.insert(commit.hash.as_str()) {
+                insertions += stat.insertions;
+                deletions += stat.deletions;
+            }
         }
     }
     DiffStat {
@@ -972,16 +981,34 @@ mod tests {
         assert!(files.is_empty());
     }
 
-    fn branch_with_stat(ins: u32, del: u32, files: &[&str]) -> (BranchLog, HashSet<String>) {
+    fn commit_with_stat(hash: &str, ins: u32, del: u32) -> Commit {
+        let now = Local::now();
+        Commit {
+            hash: hash.to_string(),
+            message: "feat: x".to_string(),
+            commit_type: Some("feat".to_string()),
+            relative_time: String::new(),
+            time: now,
+            committer_time: now,
+            url: None,
+            diff_stat: Some(DiffStat {
+                files_changed: 1,
+                insertions: ins,
+                deletions: del,
+            }),
+        }
+    }
+
+    fn branch_with_commits(commits: Vec<Commit>, files: &[&str]) -> (BranchLog, HashSet<String>) {
         let set: HashSet<String> = files.iter().map(|s| s.to_string()).collect();
         let branch = BranchLog {
             name: "b".to_string(),
             url: None,
-            commits: vec![],
+            commits,
             diff_stat: Some(DiffStat {
                 files_changed: files.len() as u32,
-                insertions: ins,
-                deletions: del,
+                insertions: 0,
+                deletions: 0,
             }),
         };
         (branch, set)
@@ -990,19 +1017,39 @@ mod tests {
     #[test]
     fn project_diff_stat_dedupes_files_across_branches() {
         let data = vec![
-            branch_with_stat(10, 2, &["a.rs", "b.rs"]),
-            branch_with_stat(5, 1, &["b.rs", "c.rs"]),
+            branch_with_commits(vec![commit_with_stat("a1", 10, 2)], &["a.rs", "b.rs"]),
+            branch_with_commits(vec![commit_with_stat("b1", 5, 1)], &["b.rs", "c.rs"]),
         ];
         let stat = project_diff_stat(&data);
         assert_eq!(stat.insertions, 15);
         assert_eq!(stat.deletions, 3);
-        // a.rs, b.rs, c.rs — b.rs counted once across branches.
+        // a.rs, b.rs, c.rs: b.rs counted once across branches.
         assert_eq!(stat.files_changed, 3);
     }
 
     #[test]
+    fn project_diff_stat_counts_shared_commit_once() {
+        let data = vec![
+            branch_with_commits(
+                vec![
+                    commit_with_stat("shared", 10, 2),
+                    commit_with_stat("only-a", 3, 0),
+                ],
+                &["a.rs"],
+            ),
+            branch_with_commits(vec![commit_with_stat("shared", 10, 2)], &["a.rs"]),
+        ];
+        let stat = project_diff_stat(&data);
+        assert_eq!(stat.insertions, 13);
+        assert_eq!(stat.deletions, 2);
+    }
+
+    #[test]
     fn project_diff_stat_ignores_branches_without_stat() {
-        let mut data = vec![branch_with_stat(4, 4, &["x.rs"])];
+        let mut data = vec![branch_with_commits(
+            vec![commit_with_stat("x1", 4, 4)],
+            &["x.rs"],
+        )];
         let plain = BranchLog {
             name: "no-stat".to_string(),
             url: None,
